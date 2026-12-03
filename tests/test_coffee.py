@@ -2606,6 +2606,24 @@ class AwakeBackendTests(unittest.TestCase):
             self.assertEqual(calls, [])
 
 
+def _quiet_agent_snapshot(home: Path | None = None) -> "coffee.launchd.AgentSnapshot":
+    """A login agent that is not installed, so status tests stay off the real home."""
+    root = home or Path(HOME)
+    return coffee.launchd.AgentSnapshot(
+        home=root,
+        uid=501,
+        plist_path=root / "Library" / "LaunchAgents" / "com.lf.coffee.plist",
+        service_log_path=root / "Library" / "Logs" / "lf-coffee.log",
+        installed=False,
+        enabled=None,
+        loaded=False,
+        running=False,
+        main_pid=None,
+        started_at=None,
+        tail_path=None,
+    )
+
+
 @unittest.skipIf(coffee is None or TOOL_COMMANDS is None, f"Missing dependency: {_IMPORT_ERROR}")
 class CoffeeCliTests(unittest.TestCase):
     def test_command_is_registered_like_clock_and_note(self) -> None:
@@ -2645,6 +2663,7 @@ class CoffeeCliTests(unittest.TestCase):
             with (
                 patch.object(coffee.sys, "platform", "darwin"),
                 patch.object(coffee, "coffee_state_dir", return_value=state),
+                patch.object(coffee.launchd, "load_snapshot", return_value=_quiet_agent_snapshot()),
                 patch.object(coffee.awake, "amphetamine_installed", return_value=False),
                 patch.object(coffee.awake, "amphetamine_bundle_usable", return_value=False),
                 patch.object(coffee.awake, "read_closed_display_sleep_allowed", return_value=None),
@@ -2666,6 +2685,7 @@ class CoffeeCliTests(unittest.TestCase):
             with (
                 patch.object(coffee.sys, "platform", "darwin"),
                 patch.object(coffee, "coffee_state_dir", return_value=state),
+                patch.object(coffee.launchd, "load_snapshot", return_value=_quiet_agent_snapshot()),
                 patch.object(coffee.awake, "amphetamine_installed", return_value=True),
                 patch.object(coffee.awake, "amphetamine_bundle_usable", return_value=True),
                 patch.object(coffee.awake, "read_closed_display_sleep_allowed", return_value=False),

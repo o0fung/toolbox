@@ -22,6 +22,10 @@ running total until you open the lid or wake the Mac from the keyboard,
 trackpad, or power button; then one line covers the whole stretch.
 ``--verbose`` prints every cycle, agent, and hold change. Releasing the
 hold is not system sleep. Agent idle time does not release it.
+
+``lf coffee enable`` installs an optional login agent. Plain ``lf coffee``
+does not write that agent or call launchctl. The agent never asks for a
+password; it holds sleep only when Amphetamine is already ready.
 """
 
 from __future__ import annotations
@@ -51,9 +55,11 @@ except ImportError:  # pragma: no cover - direct script execution fallback
 try:
     from . import coffee_activity as activity
     from . import coffee_awake as awake
+    from . import coffee_launchd as launchd
 except ImportError:  # pragma: no cover - direct script execution fallback
     from tools import coffee_activity as activity
     from tools import coffee_awake as awake
+    from tools import coffee_launchd as launchd
 
 
 app = new_typer_app()
@@ -957,6 +963,12 @@ def serve(config: CoffeeConfig) -> None:
     # log and reuses the helper socket instead of asking again.
     readiness = _current_readiness(force_pmset=config.force_pmset)
     backend_name, why = awake.choose_backend(readiness)
+    # The login agent has no terminal. Amphetamine can take the hold without
+    # sudo. Anything else would call sudo, fail, and exit 1, and KeepAlive
+    # would start another copy. Exit 0 so a missing checkbox stays quiet.
+    if launchd.launchd_requested() and backend_name != "amphetamine":
+        emit(launchd.NOT_READY_MESSAGE)
+        raise typer.Exit(0)
     for line in startup_lines(config, backend_name, readiness):
         emit(line)
     access = _PmsetAccess()
@@ -1201,8 +1213,22 @@ def serve(config: CoffeeConfig) -> None:
             _LIVE = None
 
 
+def _print_log_tail(snapshot: launchd.AgentSnapshot) -> None:
+    if snapshot.tail_path is None:
+        return
+    lines = launchd.log_tail(snapshot.tail_path)
+    if not lines:
+        return
+    typer.echo("")
+    for line in lines:
+        typer.echo(line)
+
+
 def _status() -> None:
     require_macos()
+    snapshot = _agent_snapshot()
+    typer.echo(launchd.format_status_header(snapshot, now=datetime.now()))
+    typer.echo("")
     _print_live_readiness(_current_readiness(force_pmset=False))
     state_dir = coffee_state_dir()
     running = state_dir.exists() and daemon_is_running(state_dir)
@@ -1213,15 +1239,75 @@ def _status() -> None:
             info(note)
         if state_dir.exists():
             _print_saved_state(state_dir, running=False)
+        _print_log_tail(snapshot)
         return
     pid = _read_pid(state_dir)
     info("running: yes")
     if pid is not None:
         info(f"pid: {pid}")
     _print_saved_state(state_dir, running=True)
+    _print_log_tail(snapshot)
 
 
-def _stop() -> None:
+def _session_uid() -> int:
+    """Uid of the login that owns the agent. sudo keeps the invoking user."""
+    if os.geteuid() == 0:
+        text = os.environ.get("SUDO_UID")
+        if text and text.isdigit():
+            return int(text)
+    return os.getuid()
+
+
+def _coffee_pid() -> int | None:
+    state_dir = coffee_state_dir()
+    if not state_dir.exists() or not daemon_is_running(state_dir):
+        return None
+    pid = _read_pid(state_dir)
+    if pid is None or not awake.pid_alive(pid):
+        return None
+    return pid
+
+
+def _agent_snapshot() -> launchd.AgentSnapshot:
+    return launchd.load_snapshot(
+        home=awake.real_home(),
+        uid=_session_uid(),
+        coffee_pid=_coffee_pid(),
+    )
+
+
+def _refuse_root_agent() -> None:
+    if os.geteuid() == 0:
+        fatal(launchd.ROOT_MESSAGE)
+
+
+def _apply_plan(plan: launchd.ServicePlan) -> None:
+    """Write the plist, stop if requested, then run launchctl.
+
+    A non-zero plan is a refusal: nothing is written and coffee is left
+    running. Restart relies on that order.
+    """
+    if plan.exit_code != 0:
+        fatal(plan.messages[0] if plan.messages else "coffee login agent was not changed.")
+    if plan.plist is not None and plan.plist_path is not None:
+        try:
+            launchd.write_plist(plan.plist_path, plan.plist)
+        except OSError as exc:
+            fatal(f"could not write the login agent: {exc}")
+    if plan.stop_first:
+        _stop(announce_login=False)
+        if _coffee_pid() is not None:
+            fatal("coffee is still running, so the login agent was not started.")
+    for argv in plan.calls:
+        try:
+            awake.default_run(list(argv), interactive=False, timeout=30)
+        except awake.CommandError as exc:
+            fatal(str(exc))
+    for message in plan.messages:
+        info(message)
+
+
+def _stop(*, announce_login: bool = True) -> None:
     require_macos()
     state_dir = coffee_state_dir()
     if not state_dir.exists() or not daemon_is_running(state_dir):
@@ -1229,25 +1315,43 @@ def _stop() -> None:
         info("coffee is not running.")
         if note:
             info(note)
-        return
-    pid = _read_pid(state_dir)
-    if pid is None or not awake.pid_alive(pid):
-        note = awake.recover_orphan_lock(state_dir)
-        info("coffee is not running.")
-        if note:
-            info(note)
-        return
-    os.kill(pid, signal.SIGTERM)
-    if not _wait_dead(pid, 5):
-        try:
-            os.kill(pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        _wait_dead(pid, 2)
-    info(f"stopped coffee (pid {pid}).")
-    note = awake.recover_orphan_lock(state_dir)
-    if note:
-        info(note)
+    else:
+        pid = _read_pid(state_dir)
+        if pid is None or not awake.pid_alive(pid):
+            note = awake.recover_orphan_lock(state_dir)
+            info("coffee is not running.")
+            if note:
+                info(note)
+        else:
+            os.kill(pid, signal.SIGTERM)
+            if not _wait_dead(pid, 5):
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                _wait_dead(pid, 2)
+            info(f"stopped coffee (pid {pid}).")
+            note = awake.recover_orphan_lock(state_dir)
+            if note:
+                info(note)
+    # enable stays on across a clean stop. Say so, or the next login looks
+    # like the stop did not stick.
+    if announce_login and _agent_will_start_next_login():
+        info("The next login will start coffee again.")
+
+
+def _agent_will_start_next_login() -> bool:
+    try:
+        snapshot = _agent_snapshot()
+    except OSError:
+        return False
+    return snapshot.installed and snapshot.enabled is True
+
+
+def _service_plan_inputs() -> tuple[launchd.AgentSnapshot, bool]:
+    snapshot = _agent_snapshot()
+    readiness = _current_readiness(force_pmset=False)
+    return snapshot, readiness.state == "ready"
 
 
 @app.callback(invoke_without_command=True)
@@ -1374,14 +1478,76 @@ def setup() -> None:
 
 @app.command("status")
 def status() -> None:
-    """Show Amphetamine readiness, the backend, the lid, the last sleep and wake, and the last agent state."""
+    """Show the login agent, then Amphetamine, the lid, the last sleep and wake, and the last log lines.
+
+    This does not start or stop coffee, and it does not change the next login.
+    """
     _status()
 
 
 @app.command("stop")
 def stop() -> None:
-    """Stop the daemon and restore sleep settings."""
+    """Stop coffee and restore sleep settings.
+
+    This session stays down. A clean stop does not disable the login agent,
+    so the next graphical login starts coffee again when the agent is enabled.
+    """
     _stop()
+
+
+@app.command("enable")
+def enable() -> None:
+    """Install the login agent and start it on each graphical login.
+
+    Does not start coffee now. The next login does, after you log in graphically.
+    """
+    require_macos()
+    _refuse_root_agent()
+    snapshot, ready = _service_plan_inputs()
+    _apply_plan(
+        launchd.plan_enable(
+            snapshot,
+            lf_path=launchd.resolve_lf(sys.argv[0]),
+            amphetamine_ready=ready,
+        )
+    )
+
+
+@app.command("disable")
+def disable() -> None:
+    """Do not start the login agent on the next login.
+
+    Does not stop coffee that is already running, and does not delete the agent file.
+    """
+    require_macos()
+    _refuse_root_agent()
+    snapshot, _ready = _service_plan_inputs()
+    _apply_plan(launchd.plan_disable(snapshot))
+
+
+@app.command("start")
+def start() -> None:
+    """Start the login agent now.
+
+    Does not change whether the next login starts it. Run ``enable`` first.
+    """
+    require_macos()
+    _refuse_root_agent()
+    snapshot, ready = _service_plan_inputs()
+    _apply_plan(launchd.plan_start(snapshot, amphetamine_ready=ready))
+
+
+@app.command("restart")
+def restart() -> None:
+    """Stop coffee, then start the login agent again.
+
+    Checks Amphetamine and the agent first. A failed check leaves the current
+    session running. This does not change whether the next login starts it.
+    """
+    require_macos()
+    _refuse_root_agent()
+    snapshot, ready = _service_plan_inputs()
+    _apply_plan(launchd.plan_restart(snapshot, amphetamine_ready=ready))
 
 
 if __name__ == "__main__":

@@ -644,7 +644,15 @@ lf coffee --verbose
 lf coffee setup
 lf coffee status
 lf coffee stop
+lf coffee start
+lf coffee restart
+lf coffee enable
+lf coffee disable
 ```
+
+`lf coffee` on its own is still the live session. It does not install a login agent. `lf coffee enable` installs one for your user and starts coffee on the next graphical login. `lf coffee start` starts it now. `lf coffee stop` releases the sleep hold and leaves it down until `lf coffee start` or the next login. `lf coffee restart` stops it and starts it again when Amphetamine is ready. If that check fails, the current session keeps running. `lf coffee disable` skips the next login and leaves the current session running. `lf coffee status` prints whether that agent is loaded and enabled, the current hold, and the last log lines.
+
+The agent does not ask for a password. It needs Amphetamine set up once: `lf coffee setup`, then uncheck **Allow system sleep when display is closed** and quit Amphetamine so the preference is saved. A foreground `lf coffee` in a terminal can still type the pmset password once when Amphetamine is not ready.
 
 Lid state comes from IORegistry `AppleClamshellState` (`Yes` means closed). That sensor is best-effort: desktops and some VMs do not expose it, and the line says so. A closed lid names clamshell or not, how many local agents are busy, and Wi-Fi. Closing the lid is not itself system sleep. An external display is detected from `system_profiler` connection types other than `Internal`.
 
