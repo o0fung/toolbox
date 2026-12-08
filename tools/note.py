@@ -16,6 +16,8 @@ from typing import Dict, List, Optional, Sequence
 
 import typer
 from rich import print
+from rich.console import Console
+from rich.markup import escape
 from rich.tree import Tree
 
 try:
@@ -278,16 +280,106 @@ def _relative_display(path: Path, notes_root: Path) -> str:
     return path.relative_to(notes_root).as_posix()
 
 
-def _list_notes(notes_root: Path, search_root: Path) -> None:
+def _print_note_output(renderable: object) -> None:
+    """Print a tree or path on one line per row.
+
+    Rich sizes a tree to the console width and would crop a long folder
+    path. Width alone is ignored on a dumb terminal, so both dimensions
+    are set. A new console also picks up the current stdout, including
+    test capture.
+    """
+    Console(width=10_000, height=10_000, soft_wrap=True).print(renderable)
+
+
+def _display_folder(path: Path) -> str:
+    """Show the selected folder, shortened with ``~`` when it is under home."""
+    resolved = path.resolve(strict=False)
+    try:
+        relative = resolved.relative_to(Path.home())
+    except ValueError:
+        shown = resolved.as_posix()
+    else:
+        shown = "~" if relative == Path(".") else "~/" + relative.as_posix()
+    return shown if shown.endswith("/") else f"{shown}/"
+
+
+def _note_label(path: Path) -> str:
+    """Title used to open a note, without the timestamp prefix or ``.md``."""
+    match = _TIMESTAMP_PATTERN.match(path.name)
+    if match is None:
+        return path.name
+    short = path.stem[match.end():]
+    return short or path.name
+
+
+def _note_timestamp(path: Path) -> Optional[datetime]:
+    match = _TIMESTAMP_PATTERN.match(path.name)
+    if match is not None:
+        try:
+            return datetime.strptime(match.group(1), "%Y%m%d-%H%M%S")
+        except ValueError:
+            pass
+    try:
+        return datetime.fromtimestamp(path.stat().st_mtime)
+    except OSError:
+        return None
+
+
+def _direct_note_display_names(notes: Sequence[Path]) -> Dict[Path, str]:
+    """Build the visible name for each note that sits directly in one folder.
+
+    Flow:
+    1. Shorten a timestamped filename to the title used to open the note.
+    2. Leave that short name unchanged when it is unique in the folder.
+    3. When several notes share the short name, append the date.
+    4. When those notes also share the date, append the time so each row
+       stays distinguishable. A note with no usable timestamp falls back
+       to its filename.
+    """
+    labels = {path: _note_label(path) for path in notes}
+    by_label: Dict[str, List[Path]] = {}
+    for path, label in labels.items():
+        by_label.setdefault(label, []).append(path)
+
+    display: Dict[Path, str] = {}
+    for label, paths in by_label.items():
+        if len(paths) == 1:
+            display[paths[0]] = label
+            continue
+
+        stamps = {path: _note_timestamp(path) for path in paths}
+        date_counts: Dict[Optional[str], int] = {}
+        for stamp in stamps.values():
+            date_key = None if stamp is None else stamp.strftime("%Y-%m-%d")
+            date_counts[date_key] = date_counts.get(date_key, 0) + 1
+
+        for path in paths:
+            stamp = stamps[path]
+            if stamp is None:
+                display[path] = f"{label}  {path.name}"
+                continue
+            date_key = stamp.strftime("%Y-%m-%d")
+            if date_counts[date_key] > 1:
+                display[path] = f"{label}  {stamp:%Y-%m-%d %H:%M:%S}"
+            else:
+                display[path] = f"{label}  {date_key}"
+    return display
+
+
+def _list_notes(search_root: Path) -> None:
     notes = _sorted_notes(search_root)
+    folder_label = escape(_display_folder(search_root))
     if not notes:
+        if not search_root.exists():
+            typer.echo("No notes found.")
+            return
+        _print_note_output(folder_label)
         typer.echo("No notes found.")
         return
 
-    scope = _relative_display(search_root, notes_root)
-    tree = Tree(f"{notes_root.name if scope == '.' else scope}/")
+    tree = Tree(folder_label)
     _add_note_tree(tree, search_root, notes)
-    print(tree)
+    _print_note_output(tree)
 
 
 def _add_note_tree(tree: Tree, directory: Path, notes: Sequence[Path]) -> None:
@@ -302,7 +394,7 @@ def _add_note_tree(tree: Tree, directory: Path, notes: Sequence[Path]) -> None:
     )
     for child_name in child_names:
         child_directory = directory / child_name
-        child_tree = tree.add(f"{child_name}/")
+        child_tree = tree.add(escape(f"{child_name}/"))
         child_notes = [path for path in notes if child_directory in path.parents]
         _add_note_tree(child_tree, child_directory, child_notes)
 
@@ -311,8 +403,9 @@ def _add_note_tree(tree: Tree, directory: Path, notes: Sequence[Path]) -> None:
         key=lambda path: (_note_sort_time(path), path.name.casefold()),
         reverse=True,
     )
+    labels = _direct_note_display_names(direct_notes)
     for path in direct_notes:
-        tree.add(path.name)
+        tree.add(escape(labels[path]))
 
 
 def _unique_match(selector: str, candidates: Sequence[Path], notes_root: Path, search_root: Path) -> Path:
@@ -405,7 +498,12 @@ def note(
         False,
         "-l",
         "--list",
-        help="List notes as a recursive directory tree.",
+        help=(
+            "List notes as a recursive directory tree. "
+            "This is the default when no other action is given. "
+            "Folders are alphabetical and notes within each folder are newest first. "
+            "Timestamped notes are shown by title, without the datetime prefix."
+        ),
     ),
     browse: bool = typer.Option(
         False,
@@ -419,6 +517,15 @@ def note(
             "Use null for the system default."
         ),
     ),
+    open_folder: bool = typer.Option(
+        False,
+        "-o",
+        "--open",
+        help=(
+            "Open the selected notes folder in Finder, Explorer, or the system file manager. "
+            "Combine with --list to print the tree as well."
+        ),
+    ),
     new_title: Optional[str] = typer.Option(
         None,
         "-n",
@@ -430,15 +537,18 @@ def note(
         None,
         "-f",
         "--subfolder",
-        help="Create, list, search, or browse within this relative notes subfolder.",
+        help="Create, list, search, open, or browse within this relative notes subfolder.",
     ),
 ) -> None:
-    """Create, list, find, and organize timestamped Markdown notes."""
+    """Create, list, find, and organize timestamped Markdown notes.
+
+    With no other action, print the selected notes folder as a tree of note titles.
+    """
     selector_text = " ".join(selector or []).strip()
 
-    # Search, creation, and config remain exclusive actions. Listing and web
-    # browsing may run together; an invocation with neither still opens the
-    # selected folder in the platform file browser.
+    # Search, creation, config, file-manager open, and web browse stay exclusive
+    # of each other. Listing may run with either folder opener. A bare
+    # invocation is a listing: it does not create folders or open a file manager.
     selected_actions = [
         name
         for name, enabled in (
@@ -447,10 +557,14 @@ def note(
             ("config", config),
             ("list", list_all),
             ("browse", browse),
+            ("open", open_folder),
         )
         if enabled
     ]
-    if len(selected_actions) > 1 and set(selected_actions) != {"list", "browse"}:
+    if len(selected_actions) > 1 and set(selected_actions) not in (
+        {"list", "browse"},
+        {"list", "open"},
+    ):
         raise typer.BadParameter(f"Choose only one action: {', '.join(selected_actions)}")
     if config and subfolder is not None:
         raise typer.BadParameter("--subfolder cannot be used with --config")
@@ -467,14 +581,18 @@ def note(
 
     settings = _load_note_config(_DEFAULT_NOTE_CONFIG_PATH)
     notes_root = _notes_root(settings)
-    implicit_file_browse = not selected_actions
-    create_folder = new_title is not None or browse or implicit_file_browse
+    implicit_list = not selected_actions
+    create_folder = new_title is not None or browse or open_folder
     search_root = _resolve_subfolder(notes_root, subfolder, create=create_folder)
 
-    if list_all:
-        _list_notes(notes_root, search_root)
-        if not browse:
+    if list_all or implicit_list:
+        _list_notes(search_root)
+        if not browse and not open_folder:
             return
+
+    if open_folder:
+        _browse_directory(search_root)
+        return
 
     if browse:
         _browse_directory_in_web_browser(
@@ -491,10 +609,6 @@ def note(
             search_root,
         )
         _open_in_editor(target, settings["editor"] if isinstance(settings["editor"], str) else None)
-        return
-
-    if implicit_file_browse:
-        _browse_directory(search_root)
         return
 
     note_path = _create_note(

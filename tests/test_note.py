@@ -115,28 +115,102 @@ class NoteToolTests(unittest.TestCase):
         created = next(self.notes_root.glob("*.md"))
         self.assertEqual(created.read_text(encoding="utf-8"), "")
 
-    def test_recursive_list_is_a_sorted_tree(self) -> None:
+    def test_note_label_drops_timestamp_and_keeps_disambiguator(self) -> None:
+        self.assertEqual(note._note_label(Path("20260725-160000_project-ideas.md")), "project-ideas")
+        self.assertEqual(
+            note._note_label(Path("20260725-160000_project-ideas-2.md")),
+            "project-ideas-2",
+        )
+        self.assertEqual(note._note_label(Path("readme.md")), "readme.md")
+
+    def test_display_folder_shortens_home_and_keeps_outside_paths(self) -> None:
+        inside_home = Path.home() / "lf-note-display-test"
+        outside = Path("/tmp/lf-notes-outside")
+
+        self.assertEqual(note._display_folder(inside_home), "~/lf-note-display-test/")
+        self.assertEqual(
+            note._display_folder(outside),
+            f"{outside.resolve(strict=False).as_posix()}/",
+        )
+
+    def test_recursive_list_is_a_sorted_tree_of_short_names(self) -> None:
         self._write_config()
         (self.notes_root / "work").mkdir(parents=True)
         (self.notes_root / "personal").mkdir()
         (self.notes_root / "work" / "20260723-080000_older.md").write_text("", encoding="utf-8")
         (self.notes_root / "work" / "20260725-160000_api-review.md").write_text("", encoding="utf-8")
         (self.notes_root / "personal" / "20260724-090000_shopping.md").write_text("", encoding="utf-8")
+        expected = [
+            note._display_folder(self.notes_root),
+            "├── personal/",
+            "│   └── shopping",
+            "└── work/",
+            "    ├── api-review",
+            "    └── older",
+        ]
 
-        result = CliRunner().invoke(note.app, ["--list"])
+        listed = CliRunner().invoke(note.app, ["--list"])
+        with patch("tools.note._browse_directory") as browse:
+            bare = CliRunner().invoke(note.app, [])
+
+        self.assertEqual(listed.exit_code, 0, listed.output)
+        self.assertEqual(listed.output.strip().splitlines(), expected)
+        self.assertEqual(bare.exit_code, 0, bare.output)
+        self.assertEqual(bare.output, listed.output)
+        browse.assert_not_called()
+
+    def test_tree_shows_date_only_when_short_names_collide(self) -> None:
+        self._write_config()
+        work = self.notes_root / "work"
+        work.mkdir(parents=True)
+        for name in (
+            "20260726-100000_api-review.md",
+            "20260726-090000_api-review.md",
+            "20260725-160000_api-review.md",
+            "20260723-080000_older.md",
+        ):
+            (work / name).write_text("", encoding="utf-8")
+
+        result = CliRunner().invoke(note.app, ["-f", "work"])
 
         self.assertEqual(result.exit_code, 0, result.output)
         self.assertEqual(
             result.output.strip().splitlines(),
             [
-                "note/",
-                "├── personal/",
-                "│   └── 20260724-090000_shopping.md",
-                "└── work/",
-                "    ├── 20260725-160000_api-review.md",
-                "    └── 20260723-080000_older.md",
+                note._display_folder(work),
+                "├── api-review  2026-07-26 10:00:00",
+                "├── api-review  2026-07-26 09:00:00",
+                "├── api-review  2026-07-25",
+                "└── older",
             ],
         )
+
+    def test_tree_keeps_filename_without_timestamp_prefix(self) -> None:
+        self._write_config()
+        folder = self.notes_root / "scratch"
+        folder.mkdir(parents=True)
+        (folder / "readme.md").write_text("", encoding="utf-8")
+
+        result = CliRunner().invoke(note.app, ["-f", "scratch"])
+
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(
+            result.output.strip().splitlines(),
+            [note._display_folder(folder), "└── readme.md"],
+        )
+
+    def test_colliding_names_without_timestamp_show_filename(self) -> None:
+        self.notes_root.mkdir(parents=True)
+        first = self.notes_root / "20260725-160000_api-review.md"
+        second = self.notes_root / "20260726-160000_api-review.md"
+        first.write_text("", encoding="utf-8")
+        second.write_text("", encoding="utf-8")
+
+        with patch("tools.note._note_timestamp", return_value=None):
+            display = note._direct_note_display_names([first, second])
+
+        self.assertEqual(display[first], f"api-review  {first.name}")
+        self.assertEqual(display[second], f"api-review  {second.name}")
 
     def test_list_on_missing_main_folder_is_empty(self) -> None:
         self._write_config()
@@ -206,28 +280,80 @@ class NoteToolTests(unittest.TestCase):
         self.assertNotEqual(traversal.exit_code, 0)
         self.assertIn("must not contain", traversal.output)
 
-    def test_empty_invocation_browses_notes_root(self) -> None:
+    def test_empty_invocation_lists_without_creating_or_opening(self) -> None:
         self._write_config()
-        browsed: list[Path] = []
 
-        with patch("tools.note._browse_directory", side_effect=lambda path: browsed.append(path)):
+        with patch("tools.note._browse_directory") as browse:
             result = CliRunner().invoke(note.app, [])
 
         self.assertEqual(result.exit_code, 0, result.output)
-        self.assertTrue(self.notes_root.is_dir())
-        self.assertEqual(browsed, [self.notes_root])
+        self.assertEqual(result.output.strip(), "No notes found.")
+        self.assertFalse(self.notes_root.exists())
+        browse.assert_not_called()
 
-    def test_empty_invocation_browses_and_creates_selected_folder(self) -> None:
+    def test_listing_missing_subfolder_does_not_create_it(self) -> None:
+        self._write_config()
+
+        result = CliRunner().invoke(note.app, ["-f", "work/projects"])
+
+        self.assertNotEqual(result.exit_code, 0)
+        self.assertIn("not found", result.output)
+        self.assertFalse((self.notes_root / "work").exists())
+
+    def test_list_existing_empty_folder_shows_the_path(self) -> None:
+        self._write_config()
+        folder = self.notes_root / "work"
+        folder.mkdir(parents=True)
+
+        result = CliRunner().invoke(note.app, ["-f", "work"])
+
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(
+            result.output.strip().splitlines(),
+            [note._display_folder(folder), "No notes found."],
+        )
+
+    def test_open_creates_and_browses_selected_folder(self) -> None:
         self._write_config()
         browsed: list[Path] = []
 
         with patch("tools.note._browse_directory", side_effect=lambda path: browsed.append(path)):
-            result = CliRunner().invoke(note.app, ["-f", "work/projects"])
+            result = CliRunner().invoke(note.app, ["--open", "-f", "work/projects"])
 
         expected = self.notes_root / "work" / "projects"
         self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(result.output, "")
         self.assertTrue(expected.is_dir())
         self.assertEqual(browsed, [expected])
+
+    def test_list_and_open_run_together(self) -> None:
+        self._write_config()
+        target = self.notes_root / "work" / "20260725-160000_api-review.md"
+        target.parent.mkdir(parents=True)
+        target.write_text("", encoding="utf-8")
+        browsed: list[Path] = []
+
+        with patch("tools.note._browse_directory", side_effect=lambda path: browsed.append(path)):
+            result = CliRunner().invoke(note.app, ["-l", "-o", "-f", "work"])
+
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertIn("api-review", result.output)
+        self.assertNotIn("20260725-160000", result.output)
+        self.assertEqual(browsed, [target.parent])
+
+    def test_list_and_open_creates_missing_folder_then_lists_it(self) -> None:
+        self._write_config()
+        folder = self.notes_root / "work"
+
+        with patch("tools.note._browse_directory"):
+            result = CliRunner().invoke(note.app, ["-l", "--open", "-f", "work"])
+
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertTrue(folder.is_dir())
+        self.assertEqual(
+            result.output.strip().splitlines(),
+            [note._display_folder(folder), "No notes found."],
+        )
 
     def test_web_browse_opens_and_creates_selected_folder(self) -> None:
         browser = 'open -a "Google Chrome" %s'
@@ -259,7 +385,8 @@ class NoteToolTests(unittest.TestCase):
             result = CliRunner().invoke(note.app, ["--list", "--browse"])
 
         self.assertEqual(result.exit_code, 0, result.output)
-        self.assertIn("20260725-160000_api-review.md", result.output)
+        self.assertIn("api-review", result.output)
+        self.assertNotIn("20260725-160000", result.output)
         self.assertEqual(browsed, [self.notes_root])
 
     def test_web_browse_uses_folder_file_url(self) -> None:
@@ -301,7 +428,7 @@ class NoteToolTests(unittest.TestCase):
         result = CliRunner().invoke(note.app, ["--help"])
 
         self.assertEqual(result.exit_code, 0, result.output)
-        for expected in ("macOS", "Windows", "Linux", "%s", "system default"):
+        for expected in ("macOS", "Windows", "Linux", "%s", "system default", "--open", "Finder"):
             self.assertIn(expected, result.output)
 
     def test_modes_are_validated_before_side_effects(self) -> None:
@@ -309,18 +436,23 @@ class NoteToolTests(unittest.TestCase):
         combined = CliRunner().invoke(note.app, ["Title", "--list"])
         search_and_create = CliRunner().invoke(note.app, ["Title", "--new", "Other"])
         search_and_browse = CliRunner().invoke(note.app, ["Title", "--browse"])
+        open_and_search = CliRunner().invoke(note.app, ["--open", "x"])
+        open_and_browse = CliRunner().invoke(note.app, ["--open", "--browse"])
+        open_and_new = CliRunner().invoke(note.app, ["--new", "Title", "--open"])
         removed_match = CliRunner().invoke(note.app, ["--match", "x"])
-        removed_open = CliRunner().invoke(note.app, ["--open", "x"])
 
-        self.assertNotEqual(combined.exit_code, 0)
-        self.assertIn("Choose only one action", combined.output)
-        self.assertNotEqual(search_and_create.exit_code, 0)
-        self.assertIn("Choose only one action", search_and_create.output)
-        self.assertNotEqual(search_and_browse.exit_code, 0)
-        self.assertIn("Choose only one action", search_and_browse.output)
-        for removed in (removed_match, removed_open):
-            self.assertNotEqual(removed.exit_code, 0)
-            self.assertIn("No such option", removed.output)
+        for rejected in (
+            combined,
+            search_and_create,
+            search_and_browse,
+            open_and_search,
+            open_and_browse,
+            open_and_new,
+        ):
+            self.assertNotEqual(rejected.exit_code, 0)
+            self.assertIn("Choose only one action", rejected.output)
+        self.assertNotEqual(removed_match.exit_code, 0)
+        self.assertIn("No such option", removed_match.output)
         self.assertFalse(self.notes_root.exists())
 
     def test_editor_resolution_prefers_config_then_environment(self) -> None:
