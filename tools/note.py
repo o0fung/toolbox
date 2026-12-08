@@ -12,12 +12,12 @@ import sys
 import webbrowser
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import typer
 from rich import print
 from rich.console import Console
-from rich.markup import escape
+from rich.text import Text
 from rich.tree import Tree
 
 try:
@@ -325,26 +325,25 @@ def _note_timestamp(path: Path) -> Optional[datetime]:
         return None
 
 
-def _direct_note_display_names(notes: Sequence[Path]) -> Dict[Path, str]:
-    """Build the visible name for each note that sits directly in one folder.
+def _direct_note_display_names(notes: Sequence[Path]) -> Dict[Path, Tuple[str, Optional[str]]]:
+    """Build the visible title, and an optional dim suffix, for notes in one folder.
 
     Flow:
     1. Shorten a timestamped filename to the title used to open the note.
     2. Leave that short name unchanged when it is unique in the folder.
-    3. When several notes share the short name, append the date.
-    4. When those notes also share the date, append the time so each row
-       stays distinguishable. A note with no usable timestamp falls back
-       to its filename.
+    3. When several notes share the short name, the suffix is the date.
+    4. When those notes also share the date, the suffix includes the time.
+       A note with no usable timestamp uses its filename as the suffix.
     """
     labels = {path: _note_label(path) for path in notes}
     by_label: Dict[str, List[Path]] = {}
     for path, label in labels.items():
         by_label.setdefault(label, []).append(path)
 
-    display: Dict[Path, str] = {}
+    display: Dict[Path, Tuple[str, Optional[str]]] = {}
     for label, paths in by_label.items():
         if len(paths) == 1:
-            display[paths[0]] = label
+            display[paths[0]] = (label, None)
             continue
 
         stamps = {path: _note_timestamp(path) for path in paths}
@@ -356,56 +355,98 @@ def _direct_note_display_names(notes: Sequence[Path]) -> Dict[Path, str]:
         for path in paths:
             stamp = stamps[path]
             if stamp is None:
-                display[path] = f"{label}  {path.name}"
+                display[path] = (label, path.name)
                 continue
             date_key = stamp.strftime("%Y-%m-%d")
             if date_counts[date_key] > 1:
-                display[path] = f"{label}  {stamp:%Y-%m-%d %H:%M:%S}"
+                display[path] = (label, f"{stamp:%Y-%m-%d %H:%M:%S}")
             else:
-                display[path] = f"{label}  {date_key}"
+                display[path] = (label, date_key)
     return display
 
 
-def _list_notes(search_root: Path) -> None:
-    notes = _sorted_notes(search_root)
-    folder_label = escape(_display_folder(search_root))
-    if not notes:
-        if not search_root.exists():
-            typer.echo("No notes found.")
-            return
-        _print_note_output(folder_label)
-        typer.echo("No notes found.")
-        return
-
-    tree = Tree(folder_label)
-    _add_note_tree(tree, search_root, notes)
-    _print_note_output(tree)
+def _root_label(path: Path) -> Text:
+    """Bold path of the folder being listed."""
+    return Text(_display_folder(path), style="bold")
 
 
-def _add_note_tree(tree: Tree, directory: Path, notes: Sequence[Path]) -> None:
-    """Add note-containing folders alphabetically, then notes newest-first."""
-    child_names = sorted(
-        {
-            path.relative_to(directory).parts[0]
-            for path in notes
-            if len(path.relative_to(directory).parts) > 1
-        },
-        key=str.casefold,
-    )
-    for child_name in child_names:
-        child_directory = directory / child_name
-        child_tree = tree.add(escape(f"{child_name}/"))
-        child_notes = [path for path in notes if child_directory in path.parents]
-        _add_note_tree(child_tree, child_directory, child_notes)
+def _folder_label(name: str) -> Text:
+    """Bold cyan directory row, with a trailing slash."""
+    return Text(f"{name}/", style="bold cyan")
 
-    direct_notes = sorted(
-        (path for path in notes if path.parent == directory),
+
+def _note_row(title: str, suffix: Optional[str]) -> Text:
+    """Green note title. A collision suffix is dim so the title stays highlighted."""
+    # Assemble the suffix as its own span. Appending onto a green base style
+    # would leave the date green as well as dim.
+    if not suffix:
+        return Text(title, style="green")
+    return Text.assemble((title, "green"), (f"  {suffix}", "dim"))
+
+
+def _directory_children(directory: Path) -> Tuple[List[Path], List[Path]]:
+    """List immediate subfolders and Markdown notes.
+
+    Folders are A to Z. Notes are newest first. Other files are skipped.
+    A directory symlink is included as a folder; callers must not walk it,
+    because the link can point back at an ancestor.
+    """
+    try:
+        entries = list(directory.iterdir())
+    except OSError as exc:
+        raise typer.BadParameter(f"Cannot read notes folder '{directory}': {exc}") from exc
+
+    folders: List[Path] = []
+    notes: List[Path] = []
+    for entry in entries:
+        try:
+            is_directory = entry.is_dir()
+            is_note = entry.is_file() and entry.suffix == ".md"
+        except OSError as exc:
+            raise typer.BadParameter(f"Cannot read '{entry}': {exc}") from exc
+        if is_directory:
+            folders.append(entry)
+        elif is_note:
+            notes.append(entry)
+
+    folders.sort(key=lambda path: path.name.casefold())
+    notes.sort(
         key=lambda path: (_note_sort_time(path), path.name.casefold()),
         reverse=True,
     )
-    labels = _direct_note_display_names(direct_notes)
-    for path in direct_notes:
-        tree.add(escape(labels[path]))
+    return folders, notes
+
+
+def _list_notes(search_root: Path, *, recursive: bool) -> None:
+    """Print one level of the folder, or every level when ``recursive`` is set."""
+    if not search_root.exists():
+        typer.echo("No notes found.")
+        return
+
+    root = _root_label(search_root)
+    tree = Tree(root)
+    _add_directory_tree(tree, search_root, recursive)
+    if not tree.children:
+        _print_note_output(root)
+        typer.echo("No notes found.")
+        return
+    _print_note_output(tree)
+
+
+def _add_directory_tree(tree: Tree, directory: Path, recursive: bool) -> None:
+    """Add folders first, then notes. Descend only for a full listing."""
+    folders, notes = _directory_children(directory)
+    for folder in folders:
+        child = tree.add(_folder_label(folder.name))
+        # A directory symlink is shown, then left unopened so a link back to
+        # an ancestor cannot recurse forever.
+        if recursive and not folder.is_symlink():
+            _add_directory_tree(child, folder, True)
+
+    rows = _direct_note_display_names(notes)
+    for path in notes:
+        title, suffix = rows[path]
+        tree.add(_note_row(title, suffix))
 
 
 def _unique_match(selector: str, candidates: Sequence[Path], notes_root: Path, search_root: Path) -> Path:
@@ -499,8 +540,8 @@ def note(
         "-l",
         "--list",
         help=(
-            "List notes as a recursive directory tree. "
-            "This is the default when no other action is given. "
+            "List every level of folders and notes. "
+            "Without this flag, only the selected folder is shown. "
             "Folders are alphabetical and notes within each folder are newest first. "
             "Timestamped notes are shown by title, without the datetime prefix."
         ),
@@ -542,7 +583,8 @@ def note(
 ) -> None:
     """Create, list, find, and organize timestamped Markdown notes.
 
-    With no other action, print the selected notes folder as a tree of note titles.
+    With no other action, print one level of the selected folder: its subfolders and note titles.
+    Use --list to print every level.
     """
     selector_text = " ".join(selector or []).strip()
 
@@ -586,7 +628,7 @@ def note(
     search_root = _resolve_subfolder(notes_root, subfolder, create=create_folder)
 
     if list_all or implicit_list:
-        _list_notes(search_root)
+        _list_notes(search_root, recursive=list_all)
         if not browse and not open_folder:
             return
 

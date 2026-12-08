@@ -545,12 +545,12 @@ lf note --new "Project ideas"
 # Create a categorized note; missing subfolders are created automatically
 lf note --new "API decision" -f work/backend
 
-# Show the notes folder as a directory tree (also the default)
+# Show this folder only: subfolders and notes (also the default)
 lf note
-lf note -l
-
-# Show only one subfolder
 lf note -f work
+
+# Show every level
+lf note -l
 lf note -l -f work
 
 # Open by exact relative path, filename, or unique partial match
@@ -581,28 +581,26 @@ New filenames follow `YYYYmmdd-HHMMSS_<normalized-title>.md`. For example:
 
 The original title is written as the Markdown heading. Filename characters are normalized for portability across macOS, Linux, and Windows. If the same title is created within one second, a numeric suffix prevents overwriting.
 
-`lf note` prints the selected folder as a tree. The root line is that folder (`~/Documents/notes/`, or `~/Documents/notes/work/` with `-f work`). Timestamped notes are shown by title, without the datetime prefix or `.md`:
+`lf note` prints one level of the selected folder (`~/Documents/notes/`, or `~/Documents/notes/work/` with `-f work`). `lf note -l` prints every level. Timestamped notes are shown by title, without the datetime prefix or `.md`:
 
 ```text
 ~/Documents/notes/
 ├── personal/
-│   └── shopping
-└── work/
-    ├── api-review
-    └── older
+├── work/
+└── inbox-note
 ```
 
-Folders are alphabetical and notes inside a folder are newest first. Only Markdown notes are shown, so empty subfolders stay hidden. If two notes in the same folder shorten to the same title, those rows also show the date (`api-review  2026-07-25`). If that date is shared too, they show the time (`api-review  2026-07-26 16:00:00`). A note that does not use the timestamp prefix keeps its filename. An existing folder with no notes prints the folder path and `No notes found.` A missing main notes folder is not created.
+In a terminal the root path is bold, a subfolder is bold cyan and ends with `/`, and a note title is green. Tree lines stay in the normal tree color. Piped output keeps the same text without color. Folders are alphabetical and notes inside a folder are newest first. Other files, such as `.txt`, are hidden. Empty subfolders are shown. If two notes in the same folder shorten to the same title, those rows also show the date in dim text (`api-review  2026-07-25`). If that date is shared too, they show the time (`api-review  2026-07-26 16:00:00`). A note that does not use the timestamp prefix keeps its filename. An existing folder with no subfolders and no notes prints the folder path and `No notes found.` A missing main notes folder is not created. A directory symlink is shown as a folder and is not opened, so a link loop cannot recurse forever.
 
 **Options:**
 - `-c, --config`: Create/open `~/.config/lf-toolbox/note.defaults.json` and exit.
-- `-l, --list`: List notes as a recursive directory tree. This is also what `lf note` does when no other action is given. It may be combined with `--open` or `--browse`.
+- `-l, --list`: List every level of folders and notes. Without this flag, `lf note` shows only the selected folder. It may be combined with `--open` or `--browse`.
 - `-o, --open`: Open the selected notes folder in Finder, Explorer, or the system file manager. A missing folder is created. It may be combined with `--list`.
 - `-b, --browse`: Open the selected notes folder as a `file://` URL in the default web browser. It may be combined with `--list`.
 - `-n, --new TITLE`: Create and open a new timestamped note.
 - `-f, --subfolder PATH`: Restrict creation, listing, opening, or browsing to a relative subfolder.
 
-Positional text opens an exact or uniquely matching existing note. With no positional text or action, `note` prints the tree and does not create a missing folder. `lf note --open` opens that folder in Finder or the platform file manager. Explicit `--browse` uses the default web browser. `--open` and `--browse` are separate actions, and neither accepts a note name. Subfolders are ordinary filesystem folders and are created automatically when opening, browsing, or creating. They may be moved or renamed in Finder or another file manager; recursive listing and matching discover the current structure without an index or database. Absolute paths and parent traversal (`..`) are rejected for `--subfolder`. Ambiguous matches still list the full timestamped path.
+Positional text opens an exact or uniquely matching existing note, including a note inside a subfolder. With no positional text or action, `note` prints one level of the selected folder and does not create a missing folder. `lf note --open` opens that folder in Finder or the platform file manager. Explicit `--browse` uses the default web browser. `--open` and `--browse` are separate actions, and neither accepts a note name. Subfolders are ordinary filesystem folders and are created automatically when opening, browsing, or creating. They may be moved or renamed in Finder or another file manager; recursive listing and matching discover the current structure without an index or database. Absolute paths and parent traversal (`..`) are rejected for `--subfolder`. Ambiguous matches still list the full timestamped path.
 
 The configuration is loaded automatically whenever `note` runs:
 ```json

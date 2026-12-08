@@ -156,7 +156,16 @@ class NoteToolTests(unittest.TestCase):
         self.assertEqual(listed.exit_code, 0, listed.output)
         self.assertEqual(listed.output.strip().splitlines(), expected)
         self.assertEqual(bare.exit_code, 0, bare.output)
-        self.assertEqual(bare.output, listed.output)
+        self.assertEqual(
+            bare.output.strip().splitlines(),
+            [
+                note._display_folder(self.notes_root),
+                "├── personal/",
+                "└── work/",
+            ],
+        )
+        self.assertNotIn("shopping", bare.output)
+        self.assertNotIn("api-review", bare.output)
         browse.assert_not_called()
 
     def test_tree_shows_date_only_when_short_names_collide(self) -> None:
@@ -209,8 +218,86 @@ class NoteToolTests(unittest.TestCase):
         with patch("tools.note._note_timestamp", return_value=None):
             display = note._direct_note_display_names([first, second])
 
-        self.assertEqual(display[first], f"api-review  {first.name}")
-        self.assertEqual(display[second], f"api-review  {second.name}")
+        self.assertEqual(display[first], ("api-review", first.name))
+        self.assertEqual(display[second], ("api-review", second.name))
+
+    def test_listing_row_styles(self) -> None:
+        from rich.style import Style
+
+        root = note._root_label(Path.home() / "lf-note-display-test")
+        folder = note._folder_label("work")
+        title = note._note_row("api-review", None)
+        dated = note._note_row("api-review", "2026-07-25")
+
+        def as_style(style: object) -> Style:
+            return style if isinstance(style, Style) else Style.parse(str(style))
+
+        self.assertEqual(root.plain, "~/lf-note-display-test/")
+        self.assertEqual(as_style(root.style), Style(bold=True))
+        self.assertEqual(folder.plain, "work/")
+        self.assertEqual(as_style(folder.style), Style.parse("bold cyan"))
+        self.assertEqual(title.plain, "api-review")
+        self.assertEqual(as_style(title.style), Style.parse("green"))
+        self.assertEqual(dated.plain, "api-review  2026-07-25")
+        title_span, date_span = dated.spans
+        self.assertEqual(title_span.start, 0)
+        self.assertEqual(title_span.end, len("api-review"))
+        self.assertEqual(as_style(title_span.style), Style.parse("green"))
+        self.assertEqual(date_span.start, len("api-review"))
+        self.assertEqual(date_span.end, len(dated.plain))
+        self.assertEqual(as_style(date_span.style), Style.parse("dim"))
+
+    def test_bare_list_shows_empty_folders_and_hides_other_files(self) -> None:
+        self._write_config()
+        (self.notes_root / "archive").mkdir(parents=True)
+        (self.notes_root / "work").mkdir()
+        (self.notes_root / "ignore.txt").write_text("x", encoding="utf-8")
+        (self.notes_root / "work" / "20260725-160000_api-review.md").write_text("", encoding="utf-8")
+
+        bare = CliRunner().invoke(note.app, [])
+        listed = CliRunner().invoke(note.app, ["--list"])
+
+        self.assertEqual(bare.exit_code, 0, bare.output)
+        self.assertEqual(
+            bare.output.strip().splitlines(),
+            [
+                note._display_folder(self.notes_root),
+                "├── archive/",
+                "└── work/",
+            ],
+        )
+        self.assertNotIn("ignore.txt", bare.output)
+        self.assertEqual(listed.exit_code, 0, listed.output)
+        self.assertEqual(
+            listed.output.strip().splitlines(),
+            [
+                note._display_folder(self.notes_root),
+                "├── archive/",
+                "└── work/",
+                "    └── api-review",
+            ],
+        )
+
+    def test_directory_symlink_is_listed_and_not_walked(self) -> None:
+        self._write_config()
+        work = self.notes_root / "work"
+        work.mkdir(parents=True)
+        (work / "20260725-160000_api-review.md").write_text("", encoding="utf-8")
+        alias = self.notes_root / "alias"
+        alias.symlink_to(work, target_is_directory=True)
+
+        result = CliRunner().invoke(note.app, ["--list"])
+
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(
+            result.output.strip().splitlines(),
+            [
+                note._display_folder(self.notes_root),
+                "├── alias/",
+                "└── work/",
+                "    └── api-review",
+            ],
+        )
 
     def test_list_on_missing_main_folder_is_empty(self) -> None:
         self._write_config()
