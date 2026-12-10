@@ -394,7 +394,7 @@ lf plot [FILE] [options]
 - `-t, --title TEXT`: Window title.
 - `-x, --xcol NAME|INDEX`: Column to use as X axis (time-like, numeric, or fallback to row indices). Default: first column.
 - `-s, --scale FLOAT`: Multiply plotted X values by this factor (default `1.0`). Useful for converting frame/sample index to time (numeric/index x-axis only).
-- `-y, --ycols COLS`: Comma-separated list of Y columns (names or indices). Default: all numeric except the chosen x column.
+- `-y, --ycols COLS`: Comma-separated Y columns (names, indices, or inclusive index ranges such as `5-10`). Spaces around commas are ignored. Default: all numeric except the chosen x column.
 - `--xlim start,end`: Scaled x-value slice (inclusive) before plotting. Accepts comma or colon: `--xlim 10,20` or `--xlim 10:20`. Empty start/end allowed (`,20` or `10,`).
 - `-e, --export`: Export a high‑resolution PNG (ImageExporter; independent of window size) next to the CSV (same basename) and exit. Env overrides: `PLOT_EXPORT_WIDTH`, `PLOT_EXPORT_PER_PLOT`.
 - `-w, --weight FLOAT`: Width/size control (in pixels, default 1.0). In line mode it sets line width; in `--points-only` mode it sets marker size and marker outline width.
@@ -404,7 +404,7 @@ lf plot [FILE] [options]
 - Config root is a JSON object whose keys are profile names. `-c` uses the `default` profile; `-c imu` uses the `imu` profile.
 - Each profile supports: `delimiter`, `title`, `scale`, `export`, `out_path`, `xcol`, `ycols`, `xlim`, `weight`, `points_only`.
 - `xcol` accepts string or integer.
-- `ycols` accepts either comma-separated string (`"20,21,22"`) or a list (`[20, 21, 22]`).
+- `ycols` accepts either a comma-separated string (`"2,3,5-10,20-21"`) or a list (`[2, 3, "5-10", "20-21"]`). Ranges use the same rules as `-y`.
 - Precedence: explicit CLI flags always win over config values.
 - Config path is fixed: `~/.config/lf-toolbox/plot.defaults.json`.
 - `--config-show` creates the file if missing, opens it for editing, then exits.
@@ -418,6 +418,8 @@ lf plot [FILE] [options]
 
 **Y column selection:**
 - Columns with ≥ ~60% numeric entries qualify automatically (unless overridden with `--ycols`).
+- `--ycols` and config `ycols` accept names, zero-based indices, and inclusive index ranges. `5-10` selects columns 5 through 10. `10-5` selects the same columns from 10 down to 5. A name that contains a hyphen (for example `acc-x`) is still looked up as a name.
+- Indices outside the file are skipped with one warning for that range. The chosen x column inside a range is skipped.
 - Non-numeric cells become gaps (NaN) in the plot.
 
 **X-value trimming (`--xlim`):**
@@ -441,6 +443,9 @@ lf plot ~/data/log.tsv -d $'\t' -t "Device Log"
 
 # Explicit x column by name and selected y columns
 lf plot data.csv -x timestamp -y temperature,pressure,3
+
+# Indices and inclusive ranges (spaces are fine)
+lf plot data.csv -y "2,3,5-10, 11,  20-21"
 
 # Restrict to x values 200..300 (after scaling, if -s is used)
 lf plot data.csv --xlim 200,300
@@ -490,7 +495,7 @@ Example `~/.config/lf-toolbox/plot.defaults.json`:
 {
   "default": {
     "xcol": 6,
-    "ycols": [20, 21, 22, 23, 24, 25, 11, 12, 14, 9, 10, 15, 16],
+    "ycols": ["20-25", 11, 12, 14, 9, 10, 15, 16],
     "scale": 0.02
   },
   "imu": {

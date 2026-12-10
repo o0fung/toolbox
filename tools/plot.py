@@ -6,6 +6,7 @@ import csv
 import json
 import math
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -478,6 +479,50 @@ def _collect_numeric_columns(
     return cols
 
 
+_YCOL_INDEX_RANGE_RE = re.compile(r"^(\d+)\s*-\s*(\d+)$")
+
+
+def _parse_ycol_entries(spec: str) -> List[Tuple[str, Optional[Tuple[int, int]]]]:
+    """Split a y-column spec into names, indices, and inclusive index ranges.
+
+    Commas separate entries and surrounding whitespace is ignored.
+    ``5-10`` and ``5 - 10`` are inclusive ranges. Any other entry, including
+    a name that contains a hyphen, stays a single token for name or index lookup.
+    """
+    entries: List[Tuple[str, Optional[Tuple[int, int]]]] = []
+    for raw in spec.split(","):
+        token = raw.strip()
+        match = _YCOL_INDEX_RANGE_RE.fullmatch(token) if token else None
+        if match is None:
+            entries.append((token, None))
+            continue
+        entries.append((token, (int(match.group(1)), int(match.group(2)))))
+    return entries
+
+
+def _indices_in_ycol_range(start: int, end: int, ncols: int) -> Tuple[List[int], bool]:
+    """Return in-file indices for an inclusive range, plus whether it was clipped.
+
+    Order follows the written direction: ``5-10`` ascends and ``10-5`` descends.
+    Indices outside ``0 .. ncols-1`` are omitted. ``clipped`` is true when any
+    requested index was outside that span, including a range that misses the file.
+    """
+    if ncols <= 0:
+        return [], True
+
+    step = 1 if end >= start else -1
+    requested_low = min(start, end)
+    requested_high = max(start, end)
+    clipped = requested_low < 0 or requested_high >= ncols
+    overlap_low = max(requested_low, 0)
+    overlap_high = min(requested_high, ncols - 1)
+    if overlap_low > overlap_high:
+        return [], True
+    if step > 0:
+        return list(range(overlap_low, overlap_high + 1)), clipped
+    return list(range(overlap_high, overlap_low - 1, -1)), clipped
+
+
 def _resolve_col_token(token: str, headers: List[str]) -> Optional[int]:
     token = token.strip()
     if not token:
@@ -650,7 +695,12 @@ def plot(
         help="Output PNG file path or directory when using --export. If a directory or ends with a path separator, the file name <csv_basename>.png is used. Extension .png will be appended if missing. Providing this flag implies --export if not explicitly set.",
     ),
     xcol: Optional[str] = typer.Option(None, "-x", "--xcol", help="Column (name or index) to use as X axis (time/index). Default: auto from first column"),
-    ycols: Optional[str] = typer.Option(None, "-y", "--ycols", help="Comma-separated columns (names or indices) for Y subplots. Default: all numeric except xcol"),
+    ycols: Optional[str] = typer.Option(
+        None,
+        "-y",
+        "--ycols",
+        help="Comma-separated Y columns: names, indices, or inclusive index ranges (for example 2,3,5-10). Default: all numeric except xcol",
+    ),
     xlim: Optional[str] = typer.Option(
         None,
         "--xlim",
@@ -767,7 +817,27 @@ def plot(
 
     if ycols:
         chosen_indices: List[int] = []
-        for token in ycols.split(","):
+        # Names, single indices, and inclusive ranges share one pass.
+        # A range contributes its in-file columns in written order; indices
+        # outside the file are reported once for that range, and the x column
+        # is dropped so it is not plotted against itself.
+        for token, index_range in _parse_ycol_entries(ycols):
+            if index_range is not None:
+                start, end = index_range
+                indices, clipped = _indices_in_ycol_range(start, end, ncols)
+                if clipped:
+                    last_index = max(ncols - 1, 0)
+                    warn(
+                        f"y column range '{token}' extends outside columns 0..{last_index}; skipping those"
+                    )
+                for idx in indices:
+                    if idx == x_index:
+                        warn(f"y column range '{token}' includes xcol index {idx}; skipping")
+                        continue
+                    if idx not in chosen_indices:
+                        chosen_indices.append(idx)
+                continue
+
             idx = _resolve_col_token(token, data.headers)
             if idx is None:
                 warn(f"y column token '{token.strip()}' not found; skipping")

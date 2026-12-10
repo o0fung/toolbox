@@ -92,6 +92,91 @@ class PlotToolTests(unittest.TestCase):
         self.assertEqual(filtered_ycols[0][2], [2.0])
         self.assertEqual(applied_xlim, (21.0, 23.0))
 
+    def test_parse_ycol_entries_accepts_ranges_names_and_spacing(self) -> None:
+        self.assertEqual(
+            plot._parse_ycol_entries("2,3,5-10, 11,  20-21"),
+            [
+                ("2", None),
+                ("3", None),
+                ("5-10", (5, 10)),
+                ("11", None),
+                ("20-21", (20, 21)),
+            ],
+        )
+        self.assertEqual(plot._parse_ycol_entries("10 - 8"), [("10 - 8", (10, 8))])
+        self.assertEqual(
+            plot._parse_ycol_entries("acc_x, acc-y"),
+            [("acc_x", None), ("acc-y", None)],
+        )
+        self.assertEqual(plot._parse_ycol_entries("5-5"), [("5-5", (5, 5))])
+
+    def test_indices_in_ycol_range_keeps_direction_and_clips(self) -> None:
+        self.assertEqual(plot._indices_in_ycol_range(5, 10, 22), ([5, 6, 7, 8, 9, 10], False))
+        self.assertEqual(plot._indices_in_ycol_range(10, 8, 22), ([10, 9, 8], False))
+        self.assertEqual(plot._indices_in_ycol_range(20, 25, 22), ([20, 21], True))
+        self.assertEqual(plot._indices_in_ycol_range(30, 25, 22), ([], True))
+        self.assertEqual(plot._indices_in_ycol_range(3, 3, 4), ([3], False))
+
+    def test_ycols_range_selects_those_channels(self) -> None:
+        csv_path = self._write_wide_csv(22)
+        output = self._plot_until_gui(csv_path, ["-y", "2,3,5-10, 11,  20-21"])
+        self.assertIn(
+            "Selected channels (11): "
+            "c2[2], c3[3], c5[5], c6[6], c7[7], c8[8], c9[9], c10[10], c11[11], c20[20], c21[21]",
+            output,
+        )
+
+    def test_ycols_range_skips_xcol_and_out_of_range(self) -> None:
+        csv_path = self._write_wide_csv(22)
+        output = self._plot_until_gui(csv_path, ["-x", "6", "-y", "5-7,20-25,c2"])
+        self.assertIn("Selected channels (5): c5[5], c7[7], c20[20], c21[21], c2[2]", output)
+        self.assertIn("y column range '5-7' includes xcol index 6; skipping", output)
+        self.assertIn("y column range '20-25' extends outside columns 0..21; skipping those", output)
+
+    def test_config_ycols_range_selects_channels(self) -> None:
+        with open(plot._DEFAULT_PLOT_CONFIG_PATH, "w", encoding="utf-8") as handle:
+            json.dump({"default": {"ycols": ["2", "5-7", 9, "acc-x"]}}, handle)
+
+        csv_path = self._write_wide_csv(12, extra_headers={"10": "acc-x"})
+        output = self._plot_until_gui(csv_path, ["--config"])
+        self.assertIn("Selected channels (6): c2[2], c5[5], c6[6], c7[7], c9[9], acc-x[10]", output)
+
+    def _write_wide_csv(self, ncols: int, extra_headers: dict[str, str] | None = None) -> str:
+        headers = [f"c{index}" for index in range(ncols)]
+        for index_text, name in (extra_headers or {}).items():
+            headers[int(index_text)] = name
+        row = ",".join(str(index) for index in range(ncols))
+        csv_path = os.path.join(self._temp_dir.name, "wide.csv")
+        with open(csv_path, "w", encoding="utf-8") as handle:
+            handle.write(",".join(headers) + "\n")
+            handle.write(row + "\n")
+            handle.write(row + "\n")
+        return csv_path
+
+    def _plot_until_gui(self, csv_path: str, args: list[str]) -> str:
+        runner = CliRunner()
+        with patch.dict(sys.modules, {"PyQt6": None}):
+            result = runner.invoke(plot.app, [csv_path, *args])
+        output = " ".join(_ANSI_ESCAPE.sub("", result.output).split())
+        self.assertIn("Loaded", output)
+        self.assertIn("PyQt6/pyqtgraph not available", output)
+        return output
+
+    def test_load_plot_config_accepts_ycol_ranges(self) -> None:
+        string_path = self._write_temp_json({"default": {"ycols": "2,3,5-10, 11,  20-21"}})
+        try:
+            loaded = plot._load_plot_config(string_path)
+        finally:
+            os.unlink(string_path)
+        self.assertEqual(loaded["ycols"], "2,3,5-10, 11,  20-21")
+
+        list_path = self._write_temp_json({"default": {"ycols": ["2", "5-10", 11, "20-21"]}})
+        try:
+            loaded = plot._load_plot_config(list_path)
+        finally:
+            os.unlink(list_path)
+        self.assertEqual(loaded["ycols"], "2,5-10,11,20-21")
+
     def test_load_plot_config_accepts_valid_json(self) -> None:
         path = self._write_temp_json(
             {"default": {"scale": 0.02, "xcol": 6, "ycols": [20, 21, "22"], "xlim": "10,20"}}
