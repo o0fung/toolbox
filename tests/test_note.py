@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import tempfile
 import unittest
 from datetime import datetime
@@ -20,6 +21,10 @@ except ModuleNotFoundError as exc:  # pragma: no cover - env-dependent
     _IMPORT_ERROR = exc
 else:
     _IMPORT_ERROR = None
+
+
+# Rich help styles each piece of a flag (`--open`) in its own span on CI.
+_ANSI_ESCAPE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 
 
 @unittest.skipIf(note is None, f"Missing dependency: {_IMPORT_ERROR}")
@@ -512,11 +517,11 @@ class NoteToolTests(unittest.TestCase):
         self.assertEqual(opened, [self.config_path])
 
     def test_help_shows_cross_platform_browser_config_examples(self) -> None:
-        result = CliRunner().invoke(note.app, ["--help"])
-
-        self.assertEqual(result.exit_code, 0, result.output)
+        result = CliRunner().invoke(note.app, ["--help"], color=False)
+        text = _ANSI_ESCAPE.sub("", result.output or "")
+        self.assertEqual(result.exit_code, 0, text)
         for expected in ("macOS", "Windows", "Linux", "%s", "system default", "--open", "Finder"):
-            self.assertIn(expected, result.output)
+            self.assertIn(expected, text)
 
     def test_modes_are_validated_before_side_effects(self) -> None:
         self._write_config()
